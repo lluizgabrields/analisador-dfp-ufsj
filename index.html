@@ -319,6 +319,10 @@ const nf = (d) => new Intl.NumberFormat('pt-BR', { minimumFractionDigits: d, max
 const NF0 = nf(0), NF1 = nf(1), NF2 = nf(2);
 const fmtMil = v => v == null ? '—' : NF0.format(v);
 const fmtBig = v => { if (v == null) return '—'; const a = Math.abs(v); if (a >= 1e6) return NF1.format(v / 1e6) + ' bi'; if (a >= 1e3) return NF1.format(v / 1e3) + ' mi'; return NF0.format(v) + ' mil'; };
+// Compras estimadas: no comércio o CMV já é, em essência, a compra de mercadorias (fator 1);
+// nas demais atividades aplica-se o redutor de 0,62 sugerido por Silva (2006) para empresas industriais.
+const isComercio = c => /^com[eé]rcio/i.test(c.u || '') || (!c.u && /com[eé]rcio \(atacado/i.test(c.a || ''));
+const fatorCompras = c => isComercio(c) ? 1 : 0.62;
 function V(c, y, f) { const d = c.d[y]; return d ? d[FI[f]] : null; }
 const has = (c, y) => !!c.d[y];
 const prevY = y => String(+y - 1);
@@ -391,7 +395,7 @@ const IND = [
   { k: 'PMRV', g: 'P', n: 'Prazo Médio de Recebimento de Vendas', f: 'PMRV = (DRm ÷ VB) × 365', u: 'd', dir: -1, t: 'Quanto maior, pior',
     d: 'Dias, em média, para receber dos clientes.', i: 'A DFP não traz a receita bruta; aqui usa-se a receita líquida (3.01) como aproximação, o que eleva levemente o prazo.' },
   { k: 'PMPC', g: 'P', n: 'Prazo Médio de Pagamento de Compras', f: 'PMPC = (FORNm ÷ C) × 365', u: 'd', dir: 1, t: 'Quanto maior, melhor',
-    d: 'Dias, em média, para pagar os fornecedores.', i: 'Compras estimadas por C = (CPV + EF − EI) × 0,62, redutor sugerido por Silva (2006) para empresas industriais. É uma aproximação.' },
+    d: 'Dias, em média, para pagar os fornecedores.', i: 'Compras estimadas por C = (CPV + EF − EI) nas empresas comerciais, em que o CMV corresponde essencialmente à compra de mercadorias; nas demais, aplica-se o redutor de 0,62 sugerido por Silva (2006) para empresas industriais. É uma aproximação.' },
   { k: 'CF', g: 'P', n: 'Ciclo Financeiro', f: 'CF = PMRE + PMRV − PMPC', u: 'd', dir: -1, t: 'Quanto maior, pior',
     d: 'Período entre o pagamento dos insumos e o recebimento das vendas.', i: 'Ciclo negativo indica que os fornecedores financiam o estoque e as vendas a prazo. O ciclo operacional (CO) é PMRE + PMRV.' }];
 const INDK = {}; IND.forEach(x => INDK[x.k] = x);
@@ -427,7 +431,7 @@ function calc(c, y) {
     const ESTm = p ? (g('EST') + gp('EST')) / 2 : g('EST');
     const DRm = p ? (g('CREC') + gp('CREC')) / 2 : g('CREC');
     const FORNm = p ? (g('FORN') + gp('FORN')) / 2 : g('FORN');
-    const C = (CPV + g('EST') - (p ? gp('EST') : g('EST'))) * 0.62;
+    const C = (CPV + g('EST') - (p ? gp('EST') : g('EST'))) * fatorCompras(c);
     r.PMRE = ESTm / CPV * 365; r.PMRV = DRm / RL * 365; r.PMPC = C > 0 ? FORNm / C * 365 : null;
     r.CO = r.PMRE + r.PMRV; r.CF = r.PMPC != null ? r.CO - r.PMPC : null;
   } else { r.PMRE = r.PMRV = r.PMPC = r.CO = r.CF = null; }
@@ -464,9 +468,12 @@ function avAh(fn, c, y, base, mode) {
   let ref = null;
   if (mode === 'fix') { const y0 = YEARS.find(yy => has(c, yy)); if (y0 && y0 !== y) ref = fn(c, y0); }
   else if (has(c, prevY(y)) && YEARS.includes(prevY(y))) ref = fn(c, prevY(y));
-  let ah = null, warn = false;
-  if (ref != null && ref !== 0 && v != null) { ah = v / ref * 100; warn = ref < 0; }
-  return { v, av, ah, warn };
+  let ah = null, warn = false, ns = false;
+  if (ref != null && ref !== 0 && v != null) {
+    if (v !== 0 && Math.sign(v) !== Math.sign(ref)) ns = true; // troca de sinal: número-índice sem significado
+    else { ah = v / ref * 100; warn = ref < 0; }
+  }
+  return { v, av, ah, warn, ns };
 }
 function median(a) { const s = a.filter(x => x != null && isFinite(x)).sort((x, y) => x - y); if (!s.length) return null; const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
 function quant(a, q) { const s = a.filter(x => x != null && isFinite(x)).sort((x, y) => x - y); if (!s.length) return null; const pos = (s.length - 1) * q, lo = Math.floor(pos), hi = Math.ceil(pos); return s[lo] + (s[hi] - s[lo]) * (pos - lo); }
@@ -592,18 +599,18 @@ function stmtTable(rows, base, title, nTab) {
   h += '</tr><tr>';
   ys.forEach((y, k) => h += `<th class="sep">VA</th><th>AV</th>` + (k === ys.length - 1 && S.ah === 'enc' ? '' : '<th>AH</th>'));
   h += '</tr></thead><tbody>';
-  let warnUsed = false;
+  let warnUsed = false, nsUsed = false;
   rows.forEach(([lab, fn, lv, code]) => {
     h += `<tr class="lv${lv}"><td title="Código(s) CVM: ${esc(code || 'soma de rubricas')}">${esc(lab)}</td>`;
     ys.forEach((y, k) => {
       const r = avAh(fn, c, y, base, S.ah); const last = k === ys.length - 1 && S.ah === 'enc';
       h += `<td class="sep${r.v < 0 ? ' neg' : ''}">${fmtMil(r.v)}</td><td>${r.av == null ? '—' : NF1.format(r.av)}</td>`;
-      if (!last) { if (r.warn) warnUsed = true; h += `<td class="${r.warn ? 'warnv' : ''}">${r.ah == null ? (S.ah === 'fix' && y === ys[ys.length - 1] ? '100,0' : '—') : NF1.format(r.ah) + (r.warn ? '<span class="fn">*</span>' : '')}</td>`; }
+      if (!last) { if (r.warn) warnUsed = true; if (r.ns) nsUsed = true; h += `<td class="${r.warn || r.ns ? 'warnv' : ''}">${r.ns ? 'n.s.' : r.ah == null ? (S.ah === 'fix' && y === ys[ys.length - 1] ? '100,0' : '—') : NF1.format(r.ah) + (r.warn ? '<span class="fn">*</span>' : '')}</td>`; }
     });
     h += '</tr>';
   });
   h += '</tbody></table></div>';
-  return { html: h, warn: warnUsed };
+  return { html: h, warn: warnUsed, ns: nsUsed };
 }
 function srcBlock(notes) { return `<div class="src"><p>${SRC}</p>${notes.map((n, i) => `<p>Nota ${i + 1}: ${n}</p>`).join('')}</div>`; }
 
@@ -654,8 +661,8 @@ function renderBalanco() {
   const p = stmtTable(ROWS_P, (cc, yy) => V(cc, yy, 'PT'), 'Balanço Patrimonial padronizado: Passivo e Patrimônio Líquido', 2);
   const ys = YEARS.filter(y => has(c, y));
   el.innerHTML = `<h1>Balanço Patrimonial</h1><p class="lede">Modelo sugerido de padronização (Tópico 2, slides 3, 4, 6 e 7). VA é o valor absoluto; AV = rubrica ÷ Ativo Total × 100; AH = valor no exercício ÷ valor-base × 100 (100 = estabilidade; 115 = crescimento de 15%). Passe o mouse sobre uma conta para ver o código CVM.</p>
-  ${ahToolbar()}${a.html || a}${srcBlock(['AV calculada sobre o Ativo Total. Rubricas “Outros/Demais” são obtidas por diferença, de modo que cada grupo fecha com o seu subtotal.', 'AH não é calculada quando o valor-base é nulo.' + (a.warn ? ' <span class="fn">*</span> Valor-base negativo: o número-índice exige cautela na leitura.' : ''), c.f ? 'Instituições financeiras e seguradoras usam plano de contas próprio: várias rubricas não têm correspondência direta com o modelo.' : 'Exercícios disponíveis para esta companhia: ' + ys.join(', ') + '.'])}
-  ${p.html || p}${srcBlock(['AV calculada sobre o Total do Passivo + PL.', '“Outras contas do PL” é a diferença residual entre o PL total (2.03) e as rubricas destacadas.' + (p.warn ? ' <span class="fn">*</span> Valor-base negativo: leia o número-índice com cautela.' : '')])}
+  ${ahToolbar()}${a.html || a}${srcBlock(['AV calculada sobre o Ativo Total. Rubricas “Outros/Demais” são obtidas por diferença, de modo que cada grupo fecha com o seu subtotal.', 'AH não é calculada quando o valor-base é nulo.' + (a.warn ? ' <span class="fn">*</span> Valor-base negativo: o número-índice exige cautela na leitura.' : '') + (a.ns ? ' n.s. = não significativo: o sinal da rubrica mudou entre a base e o exercício.' : ''), c.f ? 'Instituições financeiras e seguradoras usam plano de contas próprio: várias rubricas não têm correspondência direta com o modelo.' : 'Exercícios disponíveis para esta companhia: ' + ys.join(', ') + '.'])}
+  ${p.html || p}${srcBlock(['AV calculada sobre o Total do Passivo + PL.', '“Outras contas do PL” é a diferença residual entre o PL total (2.03) e as rubricas destacadas.' + (p.warn ? ' <span class="fn">*</span> Valor-base negativo: leia o número-índice com cautela.' : '') + (p.ns ? ' n.s. = não significativo: o sinal da rubrica mudou entre a base e o exercício.' : '')])}
   <h2>Composição ao longo do tempo</h2>
   <div class="grid2"><div class="panel"><h3>Ativo</h3>${stackChart({ labels: ys, parts: [{ name: 'Disponível + aplicações', values: ys.map(y => V(c, y, 'DISP') + V(c, y, 'APLIC')), color: 'var(--accent)' }, { name: 'Operacional circulante', values: ys.map(y => V(c, y, 'CREC') + V(c, y, 'EST') + V(c, y, 'OUTAC')), color: 'var(--asset2)' }, { name: 'Realizável a L.P.', values: ys.map(y => V(c, y, 'RLP')), color: 'var(--ochre)' }, { name: 'Permanente (Inv.+Imob.+Int.)', values: ys.map(y => V(c, y, 'INV') + V(c, y, 'IMOB') + V(c, y, 'INTANG')), color: 'var(--equity)' }] })}</div>
   <div class="panel"><h3>Passivo e PL</h3>${stackChart({ labels: ys, parts: [{ name: 'Passivo circulante', values: ys.map(y => V(c, y, 'PC')), color: 'var(--liab)' }, { name: 'Passivo não circulante', values: ys.map(y => V(c, y, 'PNC')), color: 'var(--liab2)' }, { name: 'Patrimônio líquido', values: ys.map(y => Math.max(0, V(c, y, 'PL'))), color: 'var(--equity)' }] })}</div></div>`;
@@ -666,7 +673,7 @@ function renderDRE() {
   const t = stmtTable(ROWS_D, (cc, yy) => V(cc, yy, 'RL'), 'Demonstração do Resultado do Exercício padronizada', 3);
   const ys = YEARS.filter(y => has(c, y));
   el.innerHTML = `<h1>Demonstração do Resultado</h1><p class="lede">Modelo padronizado (Tópico 2, slides 5 e 8), com AV sobre a Receita Líquida e AH. Valores negativos são despesas ou prejuízos.</p>${ahToolbar()}${t.html || t}
-  ${srcBlock(['AV = rubrica ÷ Receita Líquida × 100; AH = valor do exercício ÷ valor-base × 100.', 'Adaptação ao plano de contas da CVM: o subtotal 3.05 (Lucro Operacional I) já incorpora a equivalência patrimonial (3.04.06), aqui destacada antes dele; o Lucro Operacional II corresponde à conta 3.07 (resultado antes dos tributos).', 'Em bancos e seguradoras, a conta 3.01 corresponde a receitas de intermediação financeira ou de seguros, o que muda a leitura da AV.' + (t.warn ? ' <span class="fn">*</span> Valor-base negativo: leia o número-índice com cautela.' : '')])}
+  ${srcBlock(['AV = rubrica ÷ Receita Líquida × 100; AH = valor do exercício ÷ valor-base × 100.', 'Adaptação ao plano de contas da CVM: o subtotal 3.05 (Lucro Operacional I) já incorpora a equivalência patrimonial (3.04.06), aqui destacada antes dele; o Lucro Operacional II corresponde à conta 3.07 (resultado antes dos tributos).', 'Em bancos e seguradoras, a conta 3.01 corresponde a receitas de intermediação financeira ou de seguros, o que muda a leitura da AV.' + (t.warn ? ' <span class="fn">*</span> Valor-base negativo: leia o número-índice com cautela.' : '') + (t.ns ? ' n.s. = não significativo: o sinal da rubrica mudou entre a base e o exercício.' : '')])}
   <h2>Margens (AV da DRE)</h2><div class="panel">${lineChart({ labels: ys, series: [['Margem bruta', 'LB'], ['Margem operacional (Lajir)', 'LOP1'], ['Margem líquida', 'LL']].map(([n, f]) => ({ name: n, values: ys.map(y => V(c, y, 'RL') > 0 ? V(c, y, f) / V(c, y, 'RL') * 100 : null) })), fmt: v => NF1.format(v) + '%', zero: true })}</div>`;
   bindAh(el);
 }
@@ -928,7 +935,7 @@ function metas(c, y, k, alvo) { // o que precisa mudar para alcançar a mediana 
   if (k === 'GA') { out.push(['Ampliar a receita líquida', pos(alvo * r.ATm - RL), RL], ['ou reduzir o ativo médio', pos(r.ATm - RL / alvo), r.ATm]); }
   if (k === 'PMRE' && r.PMRE != null) { const d = r.PMRE - alvo; out.push([`Reduzir ${NF0.format(Math.max(0, d))} dias de estoque libera`, pos(Math.max(0, d) * Math.abs(g('CPV')) / 365)]); }
   if (k === 'PMRV' && r.PMRV != null) { const d = r.PMRV - alvo; out.push([`Reduzir ${NF0.format(Math.max(0, d))} dias de recebimento libera`, pos(Math.max(0, d) * RL / 365)]); }
-  if (k === 'PMPC' && r.PMPC != null) { const d = alvo - r.PMPC; out.push([`Alongar ${NF0.format(Math.max(0, d))} dias o pagamento libera`, pos(Math.max(0, d) * Math.abs(g('CPV')) * 0.62 / 365)]); }
+  if (k === 'PMPC' && r.PMPC != null) { const d = alvo - r.PMPC; out.push([`Alongar ${NF0.format(Math.max(0, d))} dias o pagamento libera`, pos(Math.max(0, d) * Math.abs(g('CPV')) * fatorCompras(c) / 365)]); }
   if (k === 'CF' && r.CF != null) { const d = r.CF - alvo; out.push([`Encurtar ${NF0.format(Math.max(0, d))} dias de ciclo financeiro libera`, pos(Math.max(0, d) * RL / 365)]); }
   const ok = out.filter(o => o[1] != null && (o[2] == null || o[1] <= o[2] * 0.5));
   return ok.length ? ok : out.filter(o => o[1] != null).slice(0, 1);
@@ -937,7 +944,7 @@ function drivers(c, y, k) { // rubricas que mais variaram e que afetam o índice
   const map = { LC: ['EST', 'CREC', 'DISP', 'APLIC', 'FORN', 'EMPPC', 'OUTPC'], LS: ['DISP', 'APLIC', 'CREC', 'EMPPC', 'FORN'], LG: ['AC', 'RLP', 'PC', 'PNC'], ICJ: ['LOP1', 'DESFIN', 'EMPPC', 'EMPPNC'], PCT: ['PC', 'PNC', 'PL'], CE: ['EMPPC', 'EMPPNC', 'FORN', 'OUTPNC'], EFSAT: ['EMPPC', 'EMPPNC', 'AT'], IPL: ['IMOB', 'INTANG', 'INV', 'PL'], RSV: ['RL', 'CPV', 'DVEND', 'DADM', 'DESFIN', 'IRCS'], GA: ['RL', 'AT', 'IMOB', 'EST', 'CREC'], ROA: ['LL', 'RL', 'AT'], ROE: ['LL', 'PL'], PMRE: ['EST', 'CPV'], PMRV: ['CREC', 'RL'], PMPC: ['FORN', 'CPV'], CF: ['EST', 'CREC', 'FORN'] }[k] || [];
   const p = prevY(y); if (!has(c, p)) return [];
   const NOME = { EST: 'Estoques', CREC: 'Contas a receber', DISP: 'Disponível', APLIC: 'Aplicações financeiras', FORN: 'Fornecedores', EMPPC: 'Empréstimos de curto prazo', EMPPNC: 'Empréstimos de longo prazo', OUTPC: 'Outras obrigações de curto prazo', OUTPNC: 'Outras obrigações de longo prazo', AC: 'Ativo circulante', RLP: 'Realizável a longo prazo', PC: 'Passivo circulante', PNC: 'Passivo não circulante', PL: 'Patrimônio líquido', LOP1: 'Lucro operacional (Lajir)', DESFIN: 'Despesas financeiras', IMOB: 'Imobilizado', INTANG: 'Intangível', INV: 'Investimentos', RL: 'Receita líquida', CPV: 'CPV', DVEND: 'Despesas com vendas', DADM: 'Despesas gerais e administrativas', IRCS: 'IR e CSLL', AT: 'Ativo total', LL: 'Resultado líquido' };
-  return map.map(f => { const a = V(c, y, f), b = V(c, p, f); if (!b || a == null) return null; return { n: NOME[f], ah: Math.abs(a) / Math.abs(b) * 100, a, b }; })
+  return map.map(f => { const a = V(c, y, f), b = V(c, p, f); if (!b || a == null || (a !== 0 && Math.sign(a) !== Math.sign(b))) return null; return { n: NOME[f], ah: Math.abs(a) / Math.abs(b) * 100, a, b }; })
     .filter(x => x && Math.abs(x.ah - 100) >= 8).sort((x, z) => Math.abs(z.ah - 100) - Math.abs(x.ah - 100)).slice(0, 4);
 }
 function renderPanorama() {
@@ -998,7 +1005,7 @@ function renderPanorama() {
   <li>O diagnóstico compara a companhia com a mediana do setor no mesmo ano; setores inteiros podem estar pressionados, e ficar acima da mediana não significa estar confortável.</li>
   <li>Índices são sintomas, não causas: antes de executar, confirme os números com as notas explicativas e com o fluxo de caixa, que a DFP padronizada não traz aqui.</li>
   <li>As metas assumem tudo o mais constante. Na prática, as contas se movem juntas: reduzir estoque, por exemplo, mexe em CPV, fornecedores e liquidez ao mesmo tempo.</li>
-  <li>Prazos médios usam receita líquida no lugar da receita bruta e compras estimadas com redutor, então servem para tendência, não para valor exato.</li>
+  <li>Prazos médios usam receita líquida no lugar da receita bruta e compras estimadas (com redutor de 0,62 fora do comércio), então servem para tendência, não para valor exato.</li>
   ${c.f ? '<li>Para instituições financeiras e seguradoras, liquidez, giro e prazos médios não se aplicam da mesma forma; use os índices de rentabilidade e estrutura com cautela.</li>' : ''}
   </ul></div>`;
   el.innerHTML = h;
@@ -1321,20 +1328,20 @@ function repRows(rows, c, base, ys, mode) {
     const cells = [lab];
     ys.forEach((y, k) => { const r = avAh(fn, c, y, base, mode);
       cells.push(r.v == null ? '—' : NF0.format(r.v), r.av == null ? '—' : NF1.format(r.av));
-      if (!(k === ys.length - 1 && mode === 'enc')) cells.push(r.ah == null ? (mode === 'fix' && k === ys.length - 1 ? '100,0' : '—') : NF1.format(r.ah));
+      if (!(k === 0 && mode === 'enc')) cells.push(r.ns ? 'n.s.' : r.ah == null ? (mode === 'fix' && k === 0 ? '100,0' : '—') : NF1.format(r.ah));
     });
     return { c: cells, bold: lv <= 1, ind: lv >= 3 ? 1 : 0 };
   });
 }
 function stmtCols(ys, mode, first) {
-  const avail = 842 - 72, nAH = ys.length - (mode === 'enc' ? 1 : 0);
+  const avail = 842 - 72, nAH = ys.length - (mode === 'enc' ? 1 : 0); // ys em ordem crescente: o 1º exercício não tem base no modo ano a ano
   let va = 56, av = 29;
   let others = ys.length * (va + av) + nAH * av;
   if (first + others > avail) { const k = (avail - first) / others; va = Math.floor(va * k); av = Math.floor(av * k); others = ys.length * (va + av) + nAH * av; }
   const cols = [{ t: 'Contas', w: avail - others, a: 'l' }];
-  ys.forEach((y, k) => { const last = k === ys.length - 1 && mode === 'enc';
+  ys.forEach((y, k) => { const semAH = k === 0 && mode === 'enc';
     cols.push({ t: y + ' VA', w: va, a: 'r' }, { t: 'AV', w: av, a: 'r' });
-    if (!last) cols.push({ t: 'AH', w: av, a: 'r' }); });
+    if (!semAH) cols.push({ t: 'AH', w: av, a: 'r' }); });
   return cols;
 }
 function buildPDF(c, opts) {
@@ -1354,12 +1361,12 @@ function buildPDF(c, opts) {
     { title: `Tabela 1 – Indicadores econômico-financeiros, ${c.n} — ${y}`, notes: ['Fonte: elaboração própria com dados da CVM — Demonstrações Financeiras Padronizadas (DFP), demonstrações consolidadas.', 'Nota: mediana e situação calculadas frente às companhias do mesmo setor e tipo (' + peers.list.length + ' companhias).'] });
   if (opts.bal) {
     d.h2('Balanço Patrimonial padronizado');
-    d.table(stmtCols(ys, mode, 190), repRows(ROWS_A, c, (cc, yy) => V(cc, yy, 'AT'), ys, mode), { title: `Tabela 2 – Ativo, ${c.n} — ${ys[0]}–${ys[ys.length - 1]} (R$ mil; AV em %; AH em número-índice)`, notes: ['Fonte: elaboração própria com dados da CVM (DFP consolidadas).', 'Nota: AV = rubrica ÷ ativo total × 100; AH = valor do exercício ÷ valor-base × 100.'] });
+    d.table(stmtCols(ys, mode, 190), repRows(ROWS_A, c, (cc, yy) => V(cc, yy, 'AT'), ys, mode), { title: `Tabela 2 – Ativo, ${c.n} — ${ys[0]}–${ys[ys.length - 1]} (R$ mil; AV em %; AH em número-índice)`, notes: ['Fonte: elaboração própria com dados da CVM (DFP consolidadas).', `Nota: AV = rubrica ÷ ativo total × 100; AH = valor do exercício ÷ valor-base × 100 (base: ${mode === 'fix' ? 'primeiro exercício da série' : 'exercício anterior'}); n.s. = não significativo (mudança de sinal).`] });
     d.table(stmtCols(ys, mode, 190), repRows(ROWS_P, c, (cc, yy) => V(cc, yy, 'PT'), ys, mode), { title: `Tabela 3 – Passivo e patrimônio líquido, ${c.n} — ${ys[0]}–${ys[ys.length - 1]} (R$ mil; AV em %; AH em número-índice)`, notes: ['Fonte: elaboração própria com dados da CVM (DFP consolidadas).'] });
   }
   if (opts.dre) {
     d.h2('Demonstração do Resultado');
-    d.table(stmtCols(ys, mode, 230), repRows(ROWS_D, c, (cc, yy) => V(cc, yy, 'RL'), ys, mode), { title: `Tabela 4 – DRE padronizada, ${c.n} — ${ys[0]}–${ys[ys.length - 1]} (R$ mil; AV em %; AH em número-índice)`, notes: ['Fonte: elaboração própria com dados da CVM (DFP consolidadas).', 'Nota: AV calculada sobre a receita líquida.'] });
+    d.table(stmtCols(ys, mode, 230), repRows(ROWS_D, c, (cc, yy) => V(cc, yy, 'RL'), ys, mode), { title: `Tabela 4 – DRE padronizada, ${c.n} — ${ys[0]}–${ys[ys.length - 1]} (R$ mil; AV em %; AH em número-índice)`, notes: ['Fonte: elaboração própria com dados da CVM (DFP consolidadas).', `Nota: AV calculada sobre a receita líquida; AH com base no ${mode === 'fix' ? 'primeiro exercício da série' : 'exercício anterior'}; n.s. = não significativo (mudança de sinal).`] });
   }
   if (opts.graf) {
     d.h2('Gráficos');
@@ -1564,15 +1571,15 @@ function xlsxReport(c, opts) {
   const stmt = (nome, rows, base, tab, uni) => {
     const rr = head('Análise das demonstrações contábeis', `${c.n} · exercício ${y}`);
     rr.push([{ t: `${tab} ${nome}, ${c.n} — ${ys[0]}–${ys[ys.length - 1]} (R$ mil; AV em %; AH em número-índice)`, s: 4 }]);
-    const h1 = [{ t: 'Contas', s: 3 }]; ys.forEach((yy, k) => { h1.push({ t: yy + ' VA', s: 3 }, { t: yy + ' AV', s: 3 }); if (!(k === ys.length - 1 && mode === 'enc')) h1.push({ t: yy + ' AH', s: 3 }); });
+    const h1 = [{ t: 'Contas', s: 3 }]; ys.forEach((yy, k) => { h1.push({ t: yy + ' VA', s: 3 }, { t: yy + ' AV', s: 3 }); if (!(k === 0 && mode === 'enc')) h1.push({ t: yy + ' AH', s: 3 }); });
     rr.push(h1);
     rows.forEach(([lab, fn, lv]) => { const line = [{ t: (lv >= 3 ? '    ' : '') + lab, s: lv <= 1 ? 4 : 0 }];
-      ys.forEach((yy, k) => { const r = avAh(fn, c, yy, base, mode); line.push(N(r.v, lv <= 1 ? 9 : 5), N(r.av, 6)); if (!(k === ys.length - 1 && mode === 'enc')) line.push(N(r.ah, 6)); });
+      ys.forEach((yy, k) => { const r = avAh(fn, c, yy, base, mode); line.push(N(r.v, lv <= 1 ? 9 : 5), N(r.av, 6)); if (!(k === 0 && mode === 'enc')) line.push(r.ns ? { t: 'n.s.', s: 0 } : (r.ah == null && mode === 'fix' && k === 0) ? N(100, 6) : N(r.ah, 6)); });
       rr.push(line); });
     rr.push([], [{ t: SRCX, s: 8 }], [{ t: uni, s: 8 }]);
-    return { name: nome.slice(0, 28), rows: rr, widths: [38].concat(ys.flatMap((yy, k) => (k === ys.length - 1 && mode === 'enc') ? [14, 9] : [14, 9, 9])), freeze: 5 };
+    return { name: nome.slice(0, 28), rows: rr, widths: [38].concat(ys.flatMap((yy, k) => (k === 0 && mode === 'enc') ? [14, 9] : [14, 9, 9])), freeze: 5 };
   };
-  if (opts.bal) { sheets.push(stmt('Balanço Ativo', ROWS_A, (cc, yy) => V(cc, yy, 'AT'), 'Tabela 2 –', 'Nota: AV = rubrica ÷ ativo total × 100; AH = valor do exercício ÷ valor-base × 100.'));
+  if (opts.bal) { sheets.push(stmt('Balanço Ativo', ROWS_A, (cc, yy) => V(cc, yy, 'AT'), 'Tabela 2 –', `Nota: AV = rubrica ÷ ativo total × 100; AH = valor do exercício ÷ valor-base × 100 (base: ${mode === 'fix' ? 'primeiro exercício da série' : 'exercício anterior'}); n.s. = não significativo (mudança de sinal).`));
     sheets.push(stmt('Balanço Passivo', ROWS_P, (cc, yy) => V(cc, yy, 'PT'), 'Tabela 3 –', 'Nota: AV calculada sobre o total do passivo + patrimônio líquido.')); }
   if (opts.dre) sheets.push(stmt('DRE', ROWS_D, (cc, yy) => V(cc, yy, 'RL'), 'Tabela 4 –', 'Nota: AV calculada sobre a receita líquida.'));
   if (opts.ind) {
